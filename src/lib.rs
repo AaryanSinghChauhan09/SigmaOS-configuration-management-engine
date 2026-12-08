@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-configuration-management-engine — layered config resolution.
 //!
 //! Implements systemd-style drop-in layering: base file + .d/*.conf
