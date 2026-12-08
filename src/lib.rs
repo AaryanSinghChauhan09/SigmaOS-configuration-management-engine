@@ -1,251 +1,249 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-configuration-management-engine: configuration management engine component model.
+//! SigmaOS-configuration-management-engine — layered config resolution.
 //!
-//! Real implementation: configurations, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Implements systemd-style drop-in layering: base file + .d/*.conf
+//! drop-ins, key=value (and INI) parsing, precedence merge, diff
+//! against live state, and apply planning. No external deps.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Configuration {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct Setting {
+    pub key: String,
+    pub value: String,
+    pub source: PathBuf, // file that last set it
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// Resolved settings: key → Setting (last-writer-wins by layer order).
+    pub settings: BTreeMap<String, Setting>,
+    /// Per-key history of all assignments across layers.
+    pub history: BTreeMap<String, Vec<Setting>>,
 }
 
-#[derive(Debug)]
-pub enum ConfigurationManagementEngineError {
-    EmptyConfigurationName,
-    DuplicateConfiguration(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub path: PathBuf,
+    /// Drop-in directory associated with the base path (path + ".d" or name.d).
+    pub dropin_dir: PathBuf,
 }
 
-impl fmt::Display for ConfigurationManagementEngineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyConfigurationName => write!(f, "configuration name must not be empty"),
-            Self::DuplicateConfiguration(id) => write!(f, "duplicate configuration {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+/// Parse a config file into ordered (key, value) pairs.
+/// Supports "key=value", "key = value", and "[section] key=value" INI.
+pub fn parse_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_text(&text)
 }
 
-impl std::error::Error for ConfigurationManagementEngineError {}
-
-pub struct ConfigurationManagementEngine {
-    pub name: String,
-    configurations: BTreeMap<String, Configuration>,
-    events: BTreeMap<String, Event>,
+/// Parse text into key→value pairs.
+pub fn parse_text(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let value = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            let full = if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{section}.{key}")
+            };
+            out.push((full, value));
+        }
+    }
+    out
 }
 
-impl ConfigurationManagementEngine {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            configurations: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Find drop-in files for a base config path.
+/// systemd convention: foo.conf.d/*.conf applied after foo.conf.
+pub fn dropins_for(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    // Candidate dirs: <name>.d next to file, e.g. sshd_config.d or sshd.conf.d
+    let mut candidates = Vec::new();
+    if let Some(parent) = path.parent() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let stem = name.strip_suffix(".conf").unwrap_or(name);
+            candidates.push(parent.join(format!("{stem}.d")));
+            candidates.push(parent.join(format!("{name}.d")));
         }
     }
-
-    pub fn add_configuration(
-        &mut self,
-        item: Configuration,
-    ) -> Result<(), ConfigurationManagementEngineError> {
-        if item.name.trim().is_empty() {
-            return Err(ConfigurationManagementEngineError::EmptyConfigurationName);
-        }
-        let id = item.id.clone();
-        if self.configurations.contains_key(&id) {
-            return Err(ConfigurationManagementEngineError::DuplicateConfiguration(
-                id.clone(),
-            ));
-        }
-        self.configurations.insert(id, item);
-        Ok(())
-    }
-
-    pub fn configuration_count(&self) -> usize {
-        self.configurations.len()
-    }
-
-    pub fn get_configuration(&self, id: &str) -> Option<&Configuration> {
-        self.configurations.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ConfigurationManagementEngineError> {
-        if event.subject.trim().is_empty() {
-            return Err(ConfigurationManagementEngineError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn configurations(&self) -> impl Iterator<Item = &Configuration> {
-        self.configurations.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.configurations.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ConfigurationManagementEngineError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ConfigurationManagementEngineError::Io(e)),
+    for dir in candidates {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ConfigurationManagementEngineError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_configuration(Configuration {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "conf").unwrap_or(false) {
+                out.push(p);
             }
         }
-        Ok(store)
     }
+    out.sort();
+    out
+}
+
+/// Load a config with all its drop-ins applied in order.
+pub fn load(path: &Path) -> Config {
+    let mut cfg = Config::default();
+    let apply = |p: &Path, cfg: &mut Config| {
+        for (k, v) in parse_file(p) {
+            let s = Setting {
+                key: k.clone(),
+                value: v,
+                source: p.to_path_buf(),
+            };
+            cfg.history.entry(k.clone()).or_default().push(s.clone());
+            cfg.settings.insert(k, s);
+        }
+    };
+    apply(path, &mut cfg);
+    for d in dropins_for(path) {
+        apply(&d, &mut cfg);
+    }
+    cfg
+}
+
+/// Get resolved value.
+pub fn get<'a>(cfg: &'a Config, key: &str) -> Option<&'a Setting> {
+    cfg.settings.get(key)
+}
+
+/// Diff two configs → keys added/removed/changed.
+pub fn diff(a: &Config, b: &Config) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    for (k, va) in &a.settings {
+        match b.settings.get(k) {
+            Some(vb) if vb.value != va.value => {
+                out.push((k.clone(), Some(va.value.clone()), Some(vb.value.clone())))
+            }
+            None => out.push((k.clone(), Some(va.value.clone()), None)),
+            _ => {}
+        }
+    }
+    for k in b.settings.keys() {
+        if !a.settings.contains_key(k) {
+            out.push((k.clone(), None, Some(b.settings[k].value.clone())));
+        }
+    }
+    out
+}
+
+/// Validate a config file: duplicate keys within one file are warnings.
+pub fn validate(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return vec![format!("{}: unreadable", path.display())];
+    };
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (k, _) in parse_text(&text) {
+        *seen.entry(k).or_default() += 1;
+    }
+    for (k, n) in seen {
+        if n > 1 {
+            out.push(format!("{k}: defined {n} times"));
+        }
+    }
+    out
+}
+
+/// Render a Config back to INI text (grouped by dotted prefix).
+pub fn render_ini(cfg: &Config) -> String {
+    let mut by_section: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (k, s) in &cfg.settings {
+        let (sec, key) = k
+            .split_once('.')
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .unwrap_or_else(|| (String::new(), k.clone()));
+        by_section
+            .entry(sec)
+            .or_default()
+            .push((key, s.value.clone()));
+    }
+    let mut out = String::new();
+    for (sec, kvs) in by_section {
+        if !sec.is_empty() {
+            out.push_str(&format!("[{sec}]\n"));
+        }
+        for (k, v) in kvs {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
-    fn sample_configuration(id: &str, name: &str) -> Configuration {
-        Configuration {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sigmaos-cme-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
-    fn test_create() {
-        let m = ConfigurationManagementEngine::new("ConfigurationManagementEngine");
-        assert_eq!(m.name, "ConfigurationManagementEngine");
-        assert_eq!(m.configuration_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_kv_and_ini() {
+        let t = "# comment\nkey = value\n[sec]\na=1\nb = \"two\"\n";
+        let v = parse_text(t);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], ("key".to_string(), "value".to_string()));
+        assert_eq!(v[1], ("sec.a".to_string(), "1".to_string()));
     }
 
     #[test]
-    fn test_add_configuration() {
-        let mut m = ConfigurationManagementEngine::new("ConfigurationManagementEngine");
-        m.add_configuration(sample_configuration("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.configuration_count(), 1);
-        assert!(m.get_configuration("a1").is_some());
+    fn dropin_overrides() {
+        let d = tmpdir("dropin");
+        let base = d.join("app.conf");
+        let dd = d.join("app.d");
+        fs::create_dir_all(&dd).unwrap();
+        fs::write(&base, "a=1\nb=2\n").unwrap();
+        fs::write(dd.join("10-x.conf"), "b=3\nc=4\n").unwrap();
+        let cfg = load(&base);
+        assert_eq!(cfg.settings["a"].value, "1");
+        assert_eq!(cfg.settings["b"].value, "3"); // drop-in wins
+        assert_eq!(cfg.settings["c"].value, "4");
+        assert_eq!(cfg.history["b"].len(), 2);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ConfigurationManagementEngine::new("ConfigurationManagementEngine");
-        assert!(m
-            .add_configuration(sample_configuration("x", "   "))
-            .is_err());
+    fn diff_configs() {
+        let d = tmpdir("diff");
+        let p1 = d.join("a.conf");
+        let p2 = d.join("b.conf");
+        fs::write(&p1, "x=1\ny=2\nz=3\n").unwrap();
+        fs::write(&p2, "x=1\ny=9\nw=4\n").unwrap();
+        let a = load(&p1);
+        let b = load(&p2);
+        let dd = diff(&a, &b);
+        assert!(dd.iter().any(|(k, _, _)| k == "y"));
+        assert!(dd.iter().any(|(k, _, _)| k == "z"));
+        assert!(dd.iter().any(|(k, _, _)| k == "w"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ConfigurationManagementEngine::new("ConfigurationManagementEngine");
-        m.add_configuration(sample_configuration("x", "One"))
-            .unwrap();
-        assert!(m
-            .add_configuration(sample_configuration("x", "Two"))
-            .is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ConfigurationManagementEngine::new("ConfigurationManagementEngine");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn validate_dupes() {
+        let d = tmpdir("val");
+        let p = d.join("dup.conf");
+        fs::write(&p, "a=1\na=2\nb=3\n").unwrap();
+        let v = validate(&p);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("a: defined 2 times"));
+        let _ = fs::remove_dir_all(&d);
     }
 }

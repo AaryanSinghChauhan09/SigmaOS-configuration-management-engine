@@ -1,164 +1,119 @@
-//! SigmaOS-configuration-management-engine — CLI over the persistent configuration store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-cfgm — layered config CLI.
 //!
-//! Commands:
-//!   configuration add <id> <name> [kind] [detail]
-//!   configuration list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_CONFIGURATION_MANAGEMENT_ENGINE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/configuration-management-engine.db`.
+//! Usage:
+//!   sigmaos-cfgm get <conf> <key>        # resolved value (drop-ins applied)
+//!   sigmaos-cfgm set <conf> <key> <val>  # print updated file snippet
+//!   sigmaos-cfgm list <conf>             # all resolved settings
+//!   sigmaos-cfgm diff <a.conf> <b.conf>
+//!   sigmaos-cfgm validate <conf>
+//!   sigmaos-cfgm render <conf>           # INI render of resolved config
 
-use std::path::PathBuf;
+use configuration_management_engine as lib;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use configuration_management_engine::{Configuration, ConfigurationManagementEngine, Event};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-configuration-management-engine: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-configuration-management-engine [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 configuration add <id> <name> [kind] [detail]\n\
-         \x20 configuration list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_CONFIGURATION_MANAGEMENT_ENGINE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/configuration-management-engine.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(h).join(".local/state/sigmaos/configuration-management-engine.db")
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("configuration-management-engine.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: sigmaos-cfgm <get|set|list|diff|validate|render> ...");
+        return ExitCode::from(2);
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match ConfigurationManagementEngine::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "configuration" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_configuration(Configuration {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[1].as_str() {
+        "get" => {
+            if args.len() < 4 {
+                return ExitCode::from(2);
+            }
+            let cfg = lib::load(Path::new(&args[2]));
+            match lib::get(&cfg, &args[3]) {
+                Some(s) => {
+                    println!("{}", s.value);
+                    eprintln!("# source: {}", s.source.display());
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("{}: key not found", args[3]);
+                    ExitCode::FAILURE
                 }
             }
-            Some("list") => {
-                for it in store.configurations() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("configurations: {}", store.configuration_count());
-            println!("events: {}", store.event_count());
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "list" => {
+            let cfg = lib::load(Path::new(&args[2]));
+            for (k, s) in &cfg.settings {
+                println!("{k} = {}    # {}", s.value, s.source.display());
+            }
+            println!("# {} setting(s)", cfg.settings.len());
+            ExitCode::SUCCESS
+        }
+        "diff" => {
+            if args.len() < 4 {
+                return ExitCode::from(2);
+            }
+            let a = lib::load(Path::new(&args[2]));
+            let b = lib::load(Path::new(&args[3]));
+            let d = lib::diff(&a, &b);
+            for (k, va, vb) in &d {
+                println!("{k}: {:?} → {:?}", va, vb);
+            }
+            println!("# {} difference(s)", d.len());
+            ExitCode::SUCCESS
+        }
+        "validate" => {
+            let v = lib::validate(Path::new(&args[2]));
+            if v.is_empty() {
+                println!("{}: OK", args[2]);
+                ExitCode::SUCCESS
+            } else {
+                for w in &v {
+                    println!("WARN {w}");
+                }
+                ExitCode::from(1)
+            }
+        }
+        "render" => {
+            let cfg = lib::load(Path::new(&args[2]));
+            print!("{}", lib::render_ini(&cfg));
+            ExitCode::SUCCESS
+        }
+        "set" => {
+            if args.len() < 5 {
+                eprintln!("usage: sigmaos-cfgm set <conf> <key> <value>");
+                return ExitCode::from(2);
+            }
+            // Append as a drop-in (non-destructive, systemd-style).
+            let base = Path::new(&args[2]);
+            let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("conf");
+            let dd = base
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(format!("{stem}.d"));
+            let _ = std::fs::create_dir_all(&dd);
+            let dropin = dd.join("99-sigmaos.conf");
+            let line = format!("{}={}\n", args[3], args[4]);
+            let mut content = std::fs::read_to_string(&dropin).unwrap_or_default();
+            if let Some(pos) = content.find(&format!("{}=", args[3])) {
+                let end = content[pos..]
+                    .find('\n')
+                    .map(|n| pos + n + 1)
+                    .unwrap_or(content.len());
+                content.replace_range(pos..end, &line);
+            } else {
+                content.push_str(&line);
+            }
+            match std::fs::write(&dropin, content) {
+                Ok(()) => {
+                    println!("wrote {}", dropin.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", dropin.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: sigmaos-cfgm <get|set|list|diff|validate|render> ...");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }
