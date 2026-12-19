@@ -1,6 +1,6 @@
 ---
 name: sigmaos-configuration-management-engine-maintenance
-description: Maintain SigmaOS-configuration-management-engine (system): Configuration Management Engine
+description: "Maintain SigmaOS-configuration-management-engine (system): Configuration Management Engine"
 ---
 
 # SigmaOS-configuration-management-engine Maintenance & Parity Skill
