@@ -7,7 +7,7 @@ description = "Configuration Management Engine"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-configuration-management-engine"]
 depends_on = []
 
 [maturity]
