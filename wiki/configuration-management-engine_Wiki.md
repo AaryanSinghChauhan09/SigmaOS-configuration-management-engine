@@ -1,6 +1,6 @@
 # SigmaOS-configuration-management-engine Component Wiki
 
-Configuration Management Engine
+Layered config resolution.
 
 ## Component contract
 

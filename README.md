@@ -1,6 +1,6 @@
 # SigmaOS-configuration-management-engine
 
-- **Description:** Configuration Management Engine
+- **Description:** Layered config resolution.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~370 non-empty LOC
 - **Tests:** `tests/` present

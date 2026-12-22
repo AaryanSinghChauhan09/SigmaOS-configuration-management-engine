@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Configuration Management Engine
+- **Description:** Layered config resolution.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-configuration-management-engine` · Version `0.1.0` · Kind `declarative_config` · Category `Declarative Config`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

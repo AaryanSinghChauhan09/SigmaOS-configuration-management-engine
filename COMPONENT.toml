@@ -3,7 +3,7 @@ name = "SigmaOS-configuration-management-engine"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Configuration Management Engine"
+description = "Layered config resolution."
 upstream = []
 
 [contract]
