@@ -4,7 +4,7 @@ Configuration Management Engine
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-configuration-management-engine`
 - **Maturity:** Implemented
 - **Language:** rust
 
